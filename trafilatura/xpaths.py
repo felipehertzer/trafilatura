@@ -405,7 +405,12 @@ def _discard_hidden(tree: HtmlElement) -> list[HtmlElement]:
     return found
 
 
-OVERALL_DISCARD_XPATH: list[Callable[[HtmlElement], list[HtmlElement]]] = [_discard_boilerplate, _discard_hidden]
+OVERALL_DISCARD_XPATH: list[Callable[[HtmlElement], list[HtmlElement]]] = [
+    _discard_boilerplate,
+    _discard_hidden,
+    # related-links blocks set as quotes ("wp-block-related-links")
+    XPath(f".//quote[re:test(@class, '{_alt(_RELATED_CLASS_TOKENS[:1])}')]", namespaces={"re": REGEXP_NS}),
+]
 
 # conflicts:
 # contains(@id, "header") or contains(@class, "header") or
