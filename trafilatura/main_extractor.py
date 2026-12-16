@@ -718,7 +718,7 @@ def recover_wild_text(
         # the page's banner, menu or footer is no part of the article, as for the frames
         if in_page_chrome(subelem):
             continue
-        source = (order.get(subelem, -1), list(subelem.iterancestors())) if no_frame else (-1, [])
+        place = (order.get(subelem, -1), list(subelem.iterancestors())) if no_frame else (-1, [])
         processed = handle_textelem(subelem, potential_tags, options)
         if processed is None:
             continue
@@ -743,7 +743,7 @@ def recover_wild_text(
             processed.set(DEFERRED_ATTR, "1")
         result_body.append(processed)
         if no_frame:
-            recovered.append((processed, *source))
+            recovered.append((processed, *place))
         if under_cap:
             existing += "\n" + (fragment or text)
         existing_elems.add(text)
