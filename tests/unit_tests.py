@@ -2588,6 +2588,37 @@ def test_recover_wild_text_default_tags():
     assert result is not None
 
 
+@pytest.mark.parametrize("taken", [False, True])
+def test_recover_wild_text_unwrapped_span(taken):
+    "The text of a span the main pass unwrapped is recovered unless the main pass took it."
+    sentence = "A numbered entry kept in a span, long enough to be a sentence of its own."
+    page = html.fromstring(f"<body><div><p>Short intro.</p><p><span>{sentence}</span></p></div></body>")
+    backup = deepcopy(page)
+    order = list(page.iter())
+    # the main pass's pruning unwraps spans, their text goes to the paragraph
+    etree.strip_tags(page, "span")
+    if taken:
+        page.find(".//p[2]").text = None
+    pairs = list(zip(order, backup.iter(), strict=True))
+    result = recover_wild_text(backup, etree.Element("body"), core.Extractor(), pairs=pairs)
+    assert " ".join(result.itertext()).count(sentence) == (0 if taken else 1)
+
+
+def test_recover_wild_text_moved_out_again():
+    "An element moved into the output and deleted there again, like a trailing title, was not taken."
+    sentence = "A paragraph the main pass moved into the output and deleted there again."
+    page = html.fromstring(f"<body><div><p>Short intro.</p><p>{sentence}</p></div></body>")
+    backup = deepcopy(page)
+    order = list(page.iter())
+    result_body = etree.Element("body")
+    moved = page.find(".//p[2]")
+    result_body.append(moved)
+    result_body.remove(moved)
+    pairs = list(zip(order, backup.iter(), strict=True))
+    result = recover_wild_text(backup, result_body, core.Extractor(), pairs=pairs)
+    assert " ".join(result.itertext()).count(sentence) == 1
+
+
 def test_recover_wild_text_list_after_colon():
     "regression #431: a list introduced by a paragraph ending in a colon is recovered in the default mode"
     intro = "The personal information we collect about you may be used to:"

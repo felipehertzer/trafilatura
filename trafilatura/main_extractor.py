@@ -643,6 +643,17 @@ def _is_sentence(text: str) -> bool:
     return bool(_SENTENCE_END.search(text.strip())) or len(text.split()) >= SENTENCE_MIN_WORDS
 
 
+# marks the copies of the elements the main pass unwrapped
+UNWRAPPED = "unwrapped"
+
+
+def _top(elem: _Element) -> _Element:
+    "The element at the top of the tree the element hangs from, itself when it has no parent."
+    while (parent := elem.getparent()) is not None:
+        elem = parent
+    return elem
+
+
 def recover_wild_text(
     tree: HtmlElement,
     result_body: _Element,
@@ -683,19 +694,27 @@ def recover_wild_text(
     recovered: list[tuple[_Element, int, list[_Element]]] = []
 
     pairs = pairs or []
-    # texts and tails the main pass took after copying them, before pruning merges tails into them
+    # the main pass's pruning unwraps spans and links, leaving their text, children and tail to their
+    # neighbours: unwrap the copies the same way, so the texts compared below sit where the main pass
+    # put them. A pruned element keeps its text and tail, an unwrapped one keeps nothing
     for source, twin in pairs:
+        unwrapped = source.getparent() is None and len(source) == 0 and not source.text and not source.tail
+        if unwrapped and twin.getparent() is not None and (twin.text or twin.tail or len(twin) > 0):
+            twin.tag = UNWRAPPED
+    strip_tags(tree, UNWRAPPED)
+    # an element moved into the output and deleted there again, like a trailing title, is out of it
+    in_output = [_top(source) is result_body for source, _ in pairs]
+    # texts and tails the main pass took after copying them, before pruning merges tails into them
+    for (source, twin), moved in zip(pairs, in_output, strict=True):
         if twin.text and not source.text:
             twin.text = None
-        moved = source.getroottree().getroot() is result_body
         if twin.tail and (moved or (source.tag == "done" and source.tail is None)):
             twin.tail = None
     parents = {twin for _, twin in pairs if len(twin) > 0 and twin.getparent() is not None}
     search_tree = prune_unwanted_sections(tree, potential_tags, options, keep_teasers=options.fast)
     # remove sources marked done or moved into the output, and containers left empty,
     # bottom-up so that nested containers empty out in turn
-    for source, twin in reversed(pairs):
-        moved = source.getroottree().getroot() is result_body
+    for (source, twin), moved in zip(reversed(pairs), reversed(in_output), strict=True):
         emptied = twin in parents and len(twin) == 0 and not twin.text
         if source.tag == "done" or moved or emptied:
             # emitted tails were cleared above, the removed block separated the texts around it
