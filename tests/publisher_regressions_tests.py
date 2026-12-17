@@ -1395,3 +1395,63 @@ def test_a_title_the_page_shows_whole_is_no_headline_plus_branding(title, headli
     head = f'<meta property="og:title" content="{title}">'
     head += ld({"@context": "https://schema.org", "@type": "NewsArticle", "headline": headline})
     assert extract_metadata(page(head, f"<h1>{title}</h1>")).title == expected
+
+
+# Pages whose extracted text was the text of links to other pages (2026-12 scraper audit)
+HEADLINES = [
+    "Council approves the new library budget after a long debate",
+    "Storm damage bill tops two million dollars across the region",
+    "Local team wins the grand final in a thrilling extra-time finish",
+    "School holiday programs open for bookings at the community centre",
+    "Hospital upgrade enters its final stage with the new wing opening",
+    "Farmers welcome the rain but warn the dry spell is not over yet",
+]
+
+
+def headline_links(tag="p"):
+    return "".join(f'<{tag}><a href="/news/story-{i}">{text}</a></{tag}>' for i, text in enumerate(HEADLINES))
+
+
+@pytest.mark.parametrize(
+    ("lines", "share"),
+    [
+        (HEADLINES, 1.0),
+        ([PARAGRAPH], 0.0),
+        # a story's own line holding a headline link counts the link only
+        ([f"Read more: {HEADLINES[0]}"], 1 - len("Readmore:") / len("".join(f"Read more: {HEADLINES[0]}".split()))),
+        ([], 0.0),
+    ],
+)
+def test_link_text_share(lines, share):
+    from trafilatura.htmlprocessing import link_text_share, page_link_texts
+
+    tree = fromstring(page(body=headline_links() + '<p><a href="#top">Back to the top of the page</a></p>'))
+    assert link_text_share(lines, page_link_texts(tree, "https://news.example.com/story")) == pytest.approx(share)
+    # links to a place on the page, or to the page itself, are not links to other pages
+    links = page_link_texts(tree, "https://news.example.com/news/story-0")
+    assert HEADLINES[0] not in {text for texts in links.values() for text in texts}
+    assert "Back to the top of the page" not in {text for texts in links.values() for text in texts}
+
+
+def test_a_continuation_followed_by_page_chrome_is_revealed():
+    from lxml import html
+
+    prose = "<p>" + PARAGRAPH * 2 + "</p>"
+    hidden = '<div class="rest" style="display:none">' + prose * 2 + "</div>"
+    notice = "<div><p>Hold tight - we're checking permissions before loading more content</p></div>"
+    cases = {
+        # McPherson: a style sheet and the article sidebar after the hidden block, inside the same container
+        prose + notice + hidden + '<style>.x{}</style><div class="article-page-sidebar">Most read</div>': True,
+        # a short lead before the notice (a listing's "At a glance:")
+        "<p>At a glance:</p>" + notice + hidden: True,
+        # a short lead before a button is no article before it
+        "<p>At a glance:</p><button>Show</button>" + hidden: False,
+        # other content after it is not the end of the article
+        prose + notice + hidden + "<div>Related stories</div>": False,
+    }
+    for body, revealed in cases.items():
+        tree = html.fromstring(f"<html><body><article>{body}</article></body></html>")
+        reveal_hidden_continuation(tree)
+        assert (tree.find(".//div[@class='rest']").get("style") is None) is revealed, body
+        if revealed and "Hold tight" in body:
+            assert "Hold tight" not in tree.text_content()

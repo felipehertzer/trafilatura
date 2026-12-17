@@ -150,6 +150,11 @@ MOCK_PAGES = {
     "https://www.mirror.co.uk/news/world-news/mum-toddler-2-migrant-camp-35001555": "mirror.co.uk.migrant-camp.html",
     "https://www.organicgardener.com.au/grow-your-own-pepitas/": "organicgardener.com.au.pepitas.html",
     "https://www.aol.com/lifestyle/pamela-anderson-finally-found-freedom-160000320.html": "aol.com.pamela-anderson.html",
+    "https://www.theregister.com/2023/10/11/uk_us_data_bridge/": "theregister.com.data_bridge.html",
+    "https://www.dailymail.co.uk/lifestyle/article-15678899/Can-natural-deodorant-pits-dry-tested-13-3-actually-worked.html": "dailymail.co.uk.deodorant.html",
+    "https://arr.news/2026/11/27/157th-kingston-show-5-6-december-2026/": "arr.news.kingston_show.html",
+    "https://www.yarrawongachronicle.com.au/sport/pigeons-sign-key-forward/": "yarrawongachronicle.com.au.pigeons.html",
+    "https://www.sheppnews.com.au/property/house/": "sheppnews.com.au.house.html",
 }
 # '': '', \
 
@@ -1243,3 +1248,33 @@ def test_author_credit_prefixes():
     url = "https://www.aol.com/lifestyle/pamela-anderson-finally-found-freedom-160000320.html"
     # byline and JSON-LD author: "Story By Lydia Slater, Photographs by Pamela Hanson"
     assert extract_metadata(load_mock_page_meta(url)).author == "Lydia Slater; Pamela Hanson"
+
+
+def test_text_of_links_to_other_pages_is_no_article():
+    "A tag column, a whole-page dump or a page's navigation is not taken for the story"
+    # the first content frame is a column of links to other stories, the story is in a later one
+    url = "https://www.theregister.com/2023/10/11/uk_us_data_bridge/"
+    text = load_mock_page(url)
+    assert text.startswith("What to expect when the UK-US Data Bridge comes into force this week")
+    assert "OpenAI rolls out budget-priced" not in text
+    # an edition notice: the baseline rescue would add the site's lists of recent stories
+    url = "https://arr.news/2026/11/27/157th-kingston-show-5-6-december-2026/"
+    assert "137th Bridgetown Show" not in (load_mock_page(url) or "")
+    # the story body is marked aria-hidden, the frame's other text is mostly markup indentation
+    url = "https://www.dailymail.co.uk/lifestyle/article-15678899/Can-natural-deodorant-pits-dry-tested-13-3-actually-worked.html"
+    text = load_mock_page(url)
+    assert "natural deodorants" in text
+    assert "MOST READ IN DETAIL" not in text
+
+
+def test_story_behind_a_loading_notice():
+    "McPherson mastheads: the rest of the story waits behind 'Hold tight', a sidebar or a short lead around it"
+    url = "https://www.yarrawongachronicle.com.au/sport/pigeons-sign-key-forward/"
+    text = load_mock_page(url)
+    assert text.startswith("The Yarrawonga Pigeons are continuing to build towards the 2027 season")
+    assert "Hold tight" not in text
+    url = "https://www.sheppnews.com.au/property/house/"
+    text = load_mock_page(url)
+    assert text.startswith("At a glance:")
+    assert "Agent: Big River Real Estate" in text
+    assert "Hold tight" not in text

@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from itertools import chain
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
 
 from lxml.etree import Element, SubElement, XPath, _Element, strip_elements, strip_tags, tostring
 from lxml.html import HtmlElement
@@ -126,20 +126,22 @@ UNDO_MAX_WORDS = 50
 
 
 # The rest of an article that a "continue reading" control reveals: a hidden block, last in its
-# container, right after an element that is nothing but that control, holding article paragraphs
-# and preceded by the visible ones. Hidden blocks are otherwise discarded as page furniture. The
-# control may also be a short status notice with no link or button that a script replaces with the
-# text (McPherson mastheads: "Hold tight - we're checking permissions before loading more content"
-# above div#lockable-1).
+# container (a style sheet, a script or page chrome such as a sidebar may follow it), right after an
+# element that is nothing but that control, holding article paragraphs and preceded by the visible
+# ones. Hidden blocks are otherwise discarded as page furniture. The control may also be a short status
+# notice with no link or button that a script replaces with the text (McPherson mastheads: "Hold tight
+# - we're checking permissions before loading more content" above div#lockable-1); the visible part
+# before such a notice may be a short lead ("At a glance:").
 HIDDEN_CONTINUATION_XPATH = XPath(
     """
     .//*[@hidden or @style][@hidden or contains(translate(@style, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ \t\r\n', 'abcdefghijklmnopqrstuvwxyz'),
-    'display:none')][not(following-sibling::*)]
-    [preceding-sibling::*[1][self::button or (.//button and normalize-space() = normalize-space(.//button[1]))
-    or (not(.//a) and not(.//button) and string-length(normalize-space()) > 0 and string-length(normalize-space()) < 100
-    and not(.//p[string-length(normalize-space()) > 80]))]]
+    'display:none')]
     [count(.//p[string-length(normalize-space()) > 80]) >= 2]
-    [preceding-sibling::*[descendant-or-self::p[string-length(normalize-space()) > 80]]]
+    [(preceding-sibling::*[1][self::button or (.//button and normalize-space() = normalize-space(.//button[1]))]
+      and preceding-sibling::*[descendant-or-self::p[string-length(normalize-space()) > 80]])
+    or (preceding-sibling::*[1][not(self::button) and not(.//a) and not(.//button) and string-length(normalize-space()) > 0
+      and string-length(normalize-space()) < 100 and not(.//p[string-length(normalize-space()) > 80])]
+      and preceding-sibling::*[position() > 1][descendant-or-self::p[normalize-space()]])]
     """
 )
 
@@ -155,13 +157,27 @@ _NESTED_CONTINUATION_XPATH = XPath(
 )
 
 
+# no content: what may follow the last block of an article in its container
+_NO_CONTENT = {"style", "script", "noscript", "template", "link", "meta"}
+
+
+def _ends_its_container(elem: HtmlElement) -> bool:
+    "Only scripts, style sheets or page chrome (a sidebar the markup put there) follow it."
+    for sibling in elem.itersiblings():
+        if not isinstance(sibling.tag, str) or sibling.tag in _NO_CONTENT:
+            continue
+        if not (CHROME_CLASS.search(sibling.get("class") or "") or CHROME_ID.search(sibling.get("id") or "")):
+            return False
+    return True
+
+
 def reveal_hidden_continuation(tree: HtmlElement) -> None:
     """Un-hide the rest of an article kept behind a continue-reading control. A notice that stands
     in for the text until a script loads it goes: the text is there now (buttons go in cleaning).
     Inside a part already revealed nothing stands in for anything: what precedes a part hidden again
     there is the story's own (a subheading, a list)."""
     revealed: set[HtmlElement] = set()
-    for elem in HIDDEN_CONTINUATION_XPATH(tree):
+    for elem in filter(_ends_its_container, HIDDEN_CONTINUATION_XPATH(tree)):
         # its own last block hidden again is the rest of the same story (McPherson's #lockable-2)
         for part in [elem, *_NESTED_CONTINUATION_XPATH(elem)]:
             if part in revealed:
@@ -404,6 +420,66 @@ def collect_link_info(
     # longer strings impact recall in favor of precision
     shortelems = sum(1 for length in lengths if length < 10)
     return sum(lengths), len(mylist), shortelems, mylist
+
+
+# A link's text long enough to be a headline or a menu entry, not a linked word inside a sentence
+# (counted without whitespace)
+LINK_TEXT_MIN_CHARS = 15
+
+
+def _links_elsewhere(target: str | None, url: str | None) -> bool:
+    "A link to another page: not to a place on this one, a script, an address or a phone number."
+    target = (target or "").strip()
+    if not target or target.startswith(("#", "javascript:", "mailto:", "tel:")):
+        return False
+    if not url:
+        return True
+    try:
+        return urldefrag(urljoin(url, target))[0].rstrip("/") != urldefrag(url)[0].rstrip("/")
+    except ValueError:
+        return True
+
+
+def _unspaced(text: str) -> str:
+    "Text without its whitespace: a link's text and the extracted text break lines and join inline parts differently."
+    return "".join(text.split())
+
+
+def page_link_texts(tree: HtmlElement, url: str | None) -> dict[str, list[str]]:
+    """The texts of a tree's links to other pages (``href``, or ``target`` once converted) without
+    whitespace, indexed by their first LINK_TEXT_MIN_CHARS characters, longest first."""
+    texts = set()
+    for elem in tree.iter("a", "ref"):
+        if _links_elsewhere(elem.get("href") or elem.get("target"), url):
+            text = _unspaced(elem.text_content())
+            if len(text) >= LINK_TEXT_MIN_CHARS:
+                texts.add(text)
+    index: dict[str, list[str]] = {}
+    for text in sorted(texts, key=lambda t: (-len(t), t)):
+        index.setdefault(text[:LINK_TEXT_MIN_CHARS], []).append(text)
+    return index
+
+
+def link_text_share(lines: Sequence[str], link_texts: dict[str, list[str]]) -> float:
+    """The share of the lines' characters (whitespace aside) that are the text of links to other
+    pages: a list of headlines, a menu or a tag column reads as such once its links are gone. Each
+    line is measured on its own, longest link texts first."""
+    lines = [line for line in map(_unspaced, lines) if line]
+    total = sum(map(len, lines))
+    if not total or not link_texts:
+        return 0.0
+    covered = 0
+    for line in lines:
+        found = {
+            text
+            for start in range(len(line) - LINK_TEXT_MIN_CHARS + 1)
+            for text in link_texts.get(line[start : start + LINK_TEXT_MIN_CHARS], ())
+        }
+        rest = line
+        for text in sorted(found, key=lambda t: (-len(t), t)):
+            rest = rest.replace(text, "")
+        covered += len(line) - len(rest)
+    return covered / total
 
 
 def is_paragraph_listing(links_xpath: list[HtmlElement]) -> bool:
