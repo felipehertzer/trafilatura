@@ -440,7 +440,8 @@ def _discard_hidden(tree: HtmlElement) -> list[HtmlElement]:
             or "hidden" in (_first_of(elem, "id", elem_id, "style", style) or "")
             or (style is not None and ("display:none" in style or "display: none" in style))
             or (elem_id is not None and ("reader-comments" in elem_id or "akismet" in elem_id))
-            or elem.get("aria-hidden") == "true"
+            # hidden from assistive technology only: an element declared as the article body stays
+            or (elem.get("aria-hidden") == "true" and elem.get("itemprop") != "articleBody")
         ):
             found.append(elem)
     return found

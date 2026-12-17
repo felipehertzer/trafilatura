@@ -21,6 +21,8 @@ from .external import compare_extraction, justext_rescue
 from .htmlprocessing import (
     build_html_output,
     convert_tags,
+    link_text_share,
+    page_link_texts,
     prune_unwanted_nodes,
     tree_cleaning,
 )
@@ -37,6 +39,7 @@ from .utils import (
     language_filter,
     load_html,
     normalize_unicode,
+    trim,
 )
 from .xml import (
     META_ATTRIBUTES,
@@ -232,6 +235,18 @@ def _recall_retry(esc_tree: HtmlElement, r_options: Extractor, url: str | None) 
     return _extract_and_compare(_prepare_tree(esc_tree, r_options, url), esc_tree, r_options)
 
 
+# the baseline rescue dumps the page's text: what it adds is the story when the frames missed it, but
+# a page of menus, "you might also like" lists and video carousels when the story is short
+LINKED_RESCUE_SHARE = 0.5
+
+
+def _adds_link_list(rescue: str, current: str, tree: HtmlElement, url: str | None) -> bool:
+    "The lines a rescue adds to the current extraction are mostly the text of links to other pages."
+    current = trim(current)
+    added = [line for line in map(trim, rescue.splitlines()) if line and line not in current]
+    return bool(added) and link_text_share(added, page_link_texts(tree, url)) >= LINKED_RESCUE_SHARE
+
+
 def trafilatura_sequence(
     tree: HtmlElement,
     options: Extractor,
@@ -287,7 +302,7 @@ def trafilatura_sequence(
         b_tree = prune_unwanted_nodes(copy(tree), REMOVE_COMMENTS_AND_LISTS_XPATH) if temp_comments else tree
         b_body, b_text, b_len = baseline(b_tree)  # baseline copies element inputs
         LOGGER.debug("non-clean extracted length: %s (extraction)", b_len)
-        if b_len > len(temp_text):
+        if b_len > len(temp_text) and not _adds_link_list(b_text, temp_text, b_tree, url or options.url):
             postbody, temp_text = b_body, b_text
             forum_posts = None  # the dump saw the whole page: missing posts are boilerplate, not lost
 
