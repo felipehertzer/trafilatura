@@ -890,6 +890,73 @@ def test_the_story_behind_a_loading_notice_is_read_whole():
     assert "Hold tight" not in text
 
 
+def test_page_chrome_after_the_inner_hidden_part_does_not_keep_it_hidden():
+    "McPherson: div#pianoArticleContentFooter follows #lockable-2 inside #lockable-1."
+    short = "FRV said it responded with police after a Triple Zero call."
+    html = locked_page().replace(
+        f"<p>{LOCKED[2]}</p></div></div>", f'<p>{short}</p></div><div id="pianoArticleContentFooter"></div></div>'
+    )
+    assert "pianoArticleContentFooter" in html
+    tree = fromstring(html)
+    reveal_hidden_continuation(tree)
+    assert not tree.xpath("//*[contains(@style, 'display:none')]")
+    assert "Hold tight" not in tree.text_content()
+
+
+def test_a_story_in_short_paragraphs_behind_a_loading_notice_is_read_whole():
+    "Police news: one sentence a paragraph, only one of them over 80 characters."
+    short = [
+        "Police arrested the 32-year-old in the town centre on Monday afternoon.",
+        LOCKED[1],
+        "He was bailed to appear at the magistrates court in March next year.",
+    ]
+    html = locked_page()
+    for old, new in zip(LOCKED, short, strict=True):
+        html = html.replace(old, new)
+    text = bare_extraction(html, include_comments=False, with_metadata=False).text
+    for sentence in short:
+        assert sentence in text
+    assert "Hold tight" not in text
+
+
+def test_a_story_behind_a_notice_needs_a_full_sentence_and_more_than_one_paragraph():
+    from lxml import html
+
+    notice = "<div><p>Hold tight - we're checking permissions before loading more content</p></div>"
+    lead = "<p>" + PARAGRAPH * 2 + "</p>"
+
+    def hidden(*paragraphs):
+        return '<div class="rest" style="display:none">' + "".join(f"<p>{p}</p>" for p in paragraphs) + "</div>"
+
+    cases = {
+        # short lines only: nothing says it is a story
+        hidden("Opening hours: 9am to 5pm.", "Closed on public holidays."): False,
+        # one full sentence alone is not a story told in paragraphs
+        hidden(LOCKED[0]): False,
+        # a full sentence and a short one
+        hidden(LOCKED[0], "He said so on Monday."): True,
+    }
+    for block, revealed in cases.items():
+        tree = html.fromstring(f"<html><body><article>{lead}{notice}{block}</article></body></html>")
+        reveal_hidden_continuation(tree)
+        assert (tree.find(".//div[@class='rest']").get("style") is None) is revealed, block
+
+
+def test_after_a_script_only_prose_shows_a_hidden_part_is_the_story():
+    "React streams parts hidden after the script that moves them: Yahoo's story, APDR's subscription box."
+    from lxml import html
+
+    def streamed(*paragraphs):
+        part = '<div class="rest" hidden id="S:2">' + "".join(f"<p>{p}</p>" for p in paragraphs) + "</div>"
+        body = "<p>" + PARAGRAPH * 2 + '</p><script>$RC("B:1","S:1")</script>' + part
+        tree = html.fromstring(f"<html><body><article>{body}</article></body></html>")
+        reveal_hidden_continuation(tree)
+        return tree.find(".//div[@class='rest']").get("hidden") is None
+
+    assert streamed(LOCKED[0], LOCKED[1])
+    assert not streamed(LOCKED[0], "Subscribe to the Daily Bulletin.", "Free aviation news and analysis.")
+
+
 def test_a_hidden_block_behind_a_subscription_link_stays_hidden():
     notice = '<p>Subscribers only: <a href="/subscribe">subscribe to keep reading</a></p>'
     tree = fromstring(locked_page(notice))
