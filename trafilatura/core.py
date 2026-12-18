@@ -7,15 +7,17 @@ import json
 import logging
 import re
 import warnings
+from collections.abc import Iterator
 from configparser import ConfigParser
 from copy import copy
+from html import unescape
 from typing import Any
 
-from lxml.etree import Element, XPath, _Element, strip_tags
+from lxml.etree import Element, SubElement, XPath, _Element, strip_tags
 from lxml.html import HtmlElement
 
 # own
-from .baseline import baseline, html2txt
+from .baseline import baseline, html2txt, json_paragraphs
 from .deduplication import LRUCache, content_fingerprint, duplicate_test
 from .external import compare_extraction, justext_rescue
 from .htmlprocessing import (
@@ -26,12 +28,14 @@ from .htmlprocessing import (
     prune_unwanted_nodes,
     tree_cleaning,
 )
+from .json_metadata import JSON_ARTICLE_SCHEMA
 from .main_extractor import DEFERRED_ATTR, _elem_text, extract_comments, extract_content
 from .metadata import Document, extract_metadata
 from .settings import DEFAULT_CONFIG, ESCALATION_MAX_LENGTH, Extractor, sanitize_source, use_config
 from .utils import (
     LANGID_FLAG,
     HtmlInput,
+    as_list,
     check_html_lang,
     copy_clean_tree,
     document_base_url,
@@ -52,7 +56,7 @@ from .xpaths import (
 
 LOGGER = logging.getLogger(__name__)
 
-# recall escalation (see trafilatura_sequence, stage 4): retry a short balanced extraction
+# recall escalation (see trafilatura_sequence, stage 5): retry a short balanced extraction
 # in recall mode. Calibrated as a set against the benchmark suite (own-bench/WMB/WCXB/AEB) —
 # don't tune one value in isolation, and re-run the full suite after any change.
 # ESCALATION_MAX_LENGTH (settings): only consider extractions below this size
@@ -212,7 +216,7 @@ def _extract_and_compare(cleaned_tree: HtmlElement, tree: HtmlElement, options: 
 
 
 def _recall_retry(esc_tree: HtmlElement, r_options: Extractor, url: str | None) -> tuple[_Element, str]:
-    """Stage-4 retry: re-run cascade stages 1-2 in recall mode on the escalation input
+    """Stage-5 retry: re-run cascade stages 1-2 in recall mode on the escalation input
     (arrives comment-pruned, or intact on a thread-forum where posts are content).
     Deliberately no comment capture, no baseline (it already ran on the full page; on a
     comment-pruned tree it only yields an indistinguishable boilerplate dump), no escalation."""
@@ -231,6 +235,150 @@ def _adds_link_list(rescue: str, current: str, tree: HtmlElement, url: str | Non
     return bool(added) and link_text_share(added, page_link_texts(tree, url)) >= LINKED_RESCUE_SHARE
 
 
+# The page's own schema.org article can carry the whole story while the page shows its beginning: a
+# paywall serves the opening and the subscription offers, and the data the publisher writes for search
+# engines holds the rest. Its articleBody is the story once the extraction shows less than this share
+# of its words, with at least this much of it (characters of the words not shown) missing. Measured on
+# the scraper corpus: a teaser shows up to half of the story (Gladstone News cuts it at about half),
+# and a short regional story behind a gate misses 250 to 500 characters of it.
+OWN_BODY_SHOWN_SHARE = 0.6
+OWN_BODY_MIN_MISSING = 200
+# words are compared in runs this long: the data's own punctuation, its cells run together
+# ("62Prime:") or a caption between two paragraphs on the page break a run, not the comparison
+_OWN_BODY_RUN = 5
+# the schema.org types whose articleBody is a story; a forum thread's, a social post's or a live
+# blog's is a post or a summary
+_OWN_BODY_TYPES = JSON_ARTICLE_SCHEMA - {"discussionforumposting", "socialmediaposting", "liveblogposting"}
+# a headline that short ("News", "Home") names no one story
+_OWN_TITLE_MIN_LENGTH = 15
+_NOT_WORD = re.compile(r"\W+")
+# a paragraph with this share of code punctuation, a statement's ";" and a block's "{" or an "=",
+# is a script's text the CMS left in the body when it took the <script> tags out: such a body is
+# not the publisher's story alone
+_CODE_SYMBOLS = frozenset("{}();=[]")
+_CODE_SHARE = 0.05
+
+
+def _is_code(paragraph: str) -> bool:
+    "A paragraph that reads as a script statement rather than prose."
+    share = sum(char in _CODE_SYMBOLS for char in paragraph) / len(paragraph)
+    return share >= _CODE_SHARE and ";" in paragraph and ("{" in paragraph or "=" in paragraph)
+
+
+def _words(text: str) -> str:
+    "Text compared by its words alone: case, punctuation and quote styles set aside."
+    return " ".join(_NOT_WORD.sub(" ", text).split()).casefold()
+
+
+def _json_nodes(value: Any) -> Iterator[dict[str, Any]]:
+    """Every object in parsed JSON-LD, @graph and nested ones included, but a live blog's updates:
+    each is a post of the page, not its article."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(reversed(node))
+        elif isinstance(node, dict):
+            yield node
+            stack.extend(item for key, item in node.items() if key != "liveBlogUpdate" and isinstance(item, (dict, list)))
+
+
+def _shown_words(body: list[str], shown: list[str]) -> list[bool]:
+    "For each word of the body, whether the extraction shows it, within a run of _OWN_BODY_RUN words."
+    run = _OWN_BODY_RUN
+    runs = {tuple(shown[i : i + run]) for i in range(len(shown) - run + 1)}
+    covered = [False] * len(body)
+    for i in range(len(body) - run + 1):
+        if tuple(body[i : i + run]) in runs:
+            covered[i : i + run] = [True] * run
+    return covered
+
+
+def _node_url_keys(node: dict[str, Any]) -> set[str]:
+    "The page a schema.org node says it describes: its url, its @id, its mainEntityOfPage."
+    main = node.get("mainEntityOfPage")
+    values = [node.get("url"), node.get("@id"), *([main.get("@id"), main.get("url")] if isinstance(main, dict) else [main])]
+    return {_url_key(value) for value in values if isinstance(value, str)} - {""}
+
+
+def _page_title_keys(tree: HtmlElement) -> set[str]:
+    "The page's titles by their words: its <h1> headings, its og:/twitter: titles, its <title>."
+    titles = [" ".join(h1.text_content().split()) for h1 in tree.iter("h1")]
+    titles += tree.xpath('//meta[@property="og:title" or @name="twitter:title"]/@content|//title/text()')
+    return {key for key in map(_words, titles) if len(key) >= _OWN_TITLE_MIN_LENGTH}
+
+
+def own_article_body(tree: HtmlElement, url: str | None) -> list[str]:
+    """The paragraphs of the page's own schema.org article body: an article node whose URL is the
+    page's (its canonical link or the given URL), or whose headline is one of the page's titles.
+    The longest when several qualify; an empty list when none does. Another story's data (a page
+    that embeds a wire story's schema) names neither. A body that carries a script's text is not
+    taken."""
+    page_keys = {_url_key(url)} | {_url_key(href) for href in tree.xpath('//link[@rel="canonical"]/@href')}
+    page_keys.discard("")
+    titles: set[str] | None = None
+    best: list[str] = []
+    for script in tree.iterfind('.//script[@type="application/ld+json"]'):
+        if not script.text or "articleBody" not in script.text:
+            continue
+        try:
+            data = json.loads(script.text, strict=False)
+        except ValueError:
+            continue
+        for node in _json_nodes(data):
+            body = node.get("articleBody")
+            kinds = {str(kind).casefold() for kind in as_list(node.get("@type"))}
+            if not isinstance(body, str) or not kinds & _OWN_BODY_TYPES:
+                continue
+            own = bool(_node_url_keys(node) & page_keys)
+            if not own:
+                if titles is None:
+                    titles = _page_title_keys(tree)
+                # a headline written with character references ("US&#39;s") reads as the page's title
+                own = _words(unescape(str(node.get("headline") or node.get("name") or ""))) in titles
+            if own and len(body) > sum(map(len, best)):
+                paragraphs = json_paragraphs(body)
+                if not any(map(_is_code, paragraphs)):
+                    best = paragraphs
+    return best
+
+
+def own_body_for_beginning(
+    postbody: _Element, temp_text: str, tree: HtmlElement, url: str | None
+) -> tuple[_Element, str] | None:
+    """The page's own article body in place of an extraction that holds only its beginning.
+
+    The body must be longer than the extraction, which must show less than OWN_BODY_SHOWN_SHARE
+    of its words and miss at least OWN_BODY_MIN_MISSING characters of them. A full extraction is
+    left alone, whatever the data's own wording. What the extraction shows before the body's
+    opening (a picture's caption, a summary box) stays; the opening and everything after it (the
+    gate, the offers) give way to the body. An extraction that shows no part of the story (the
+    subscription offer itself) gives way whole. None when the page has no such body.
+    """
+    paragraphs = own_article_body(tree, url)
+    if not paragraphs or len(" ".join(paragraphs)) <= len(temp_text):
+        return None
+    words = _words(" ".join(paragraphs)).split()
+    covered = _shown_words(words, _words(temp_text).split())
+    missing = sum(len(word) + 1 for word, shown in zip(words, covered, strict=True) if not shown)
+    if sum(covered) >= OWN_BODY_SHOWN_SHARE * len(words) or missing < OWN_BODY_MIN_MISSING:
+        return None
+    opening = " ".join(words)[:80]
+    kept: list[_Element] = []
+    for child in postbody:
+        if opening in _words(" ".join(child.itertext())):
+            break
+        kept.append(child)
+    else:
+        kept = []
+    body = Element("body")
+    body.extend(copy(child) for child in kept)
+    for paragraph in paragraphs:
+        SubElement(body, "p").text = paragraph
+    LOGGER.debug("own article body: %s of %s words shown", sum(covered), len(words))
+    return body, " ".join(body.itertext()).strip()
+
+
 def trafilatura_sequence(
     tree: HtmlElement,
     options: Extractor,
@@ -241,8 +389,10 @@ def trafilatura_sequence(
     previous one under-delivered:
     1. main extractor (includes wild-text recovery for short documents)
     2. comparison with external extractors (readability/justext), skipped in fast mode
-    3. baseline rescue on the original, uncleaned tree
-    4. recall escalation in balanced or recall mode, if the result still covers little of the
+    3. the page's own schema.org article body, when the extraction holds only its beginning;
+       the stages below then do not engage
+    4. baseline rescue on the original, uncleaned tree
+    5. recall escalation in balanced or recall mode, if the result still covers little of the
        page: try justext first (except in fast mode), which can reach content the rule-based
        retry misses. If rejected, re-run stages 1-2 only in balanced mode, using recall settings
        (_recall_retry). Recall mode has already run these stages with the same settings.
@@ -280,8 +430,14 @@ def trafilatura_sequence(
 
     postbody, temp_text = _extract_and_compare(cleaned_tree, tree, options)
 
-    # 3. rescue: baseline on the original tree, accepted only if it adds text (#896)
-    if len(temp_text) < options.min_extracted_size and options.focus != "precision":
+    # 3. the page's own article body, when the extraction shows only its beginning (a paywall): it is
+    # the story, so the rescues below, which look for more of the page, have nothing to add
+    own = own_body_for_beginning(postbody, temp_text, tree, url or options.url)
+    if own is not None:
+        (postbody, temp_text), forum_posts = own, None
+
+    # 4. rescue: baseline on the original tree, accepted only if it adds text (#896)
+    if own is None and len(temp_text) < options.min_extracted_size and options.focus != "precision":
         # captured comments are output separately, keep them out of the dump (comments off: already pruned)
         b_tree = prune_unwanted_nodes(copy(tree), REMOVE_COMMENTS_AND_LISTS_XPATH) if temp_comments else tree
         b_body, b_text, b_len = baseline(b_tree)  # baseline copies element inputs
@@ -290,11 +446,12 @@ def trafilatura_sequence(
             postbody, temp_text = b_body, b_text
             forum_posts = None  # the dump saw the whole page: missing posts are boilerplate, not lost
 
-    # 4. recall escalation: a short extraction covering little of the page suggests
+    # 5. recall escalation: a short extraction covering little of the page suggests
     # under-extraction (non-article layout). Try justext, then a recall retry in balanced mode.
     # NOTE: the page measure html2txt(tree) is coupled to BASIC_CLEAN_XPATH — see settings.py.
     if (
-        options.focus != "precision"
+        own is None
+        and options.focus != "precision"
         and (options.focus == "balanced" or not options.fast)
         and 0 < len(temp_text) < ESCALATION_MAX_LENGTH
         and len(temp_text) < ESCALATION_PAGE_SHARE * len(html2txt(tree))
