@@ -1522,3 +1522,139 @@ def test_a_continuation_followed_by_page_chrome_is_revealed():
         assert (tree.find(".//div[@class='rest']").get("style") is None) is revealed, body
         if revealed and "Hold tight" in body:
             assert "Hold tight" not in tree.text_content()
+
+
+GATED_STORY = [
+    "The new bridge over the Ovens River opens to traffic next month, the council confirmed on Tuesday.",
+    "Works will close two lanes of Murphy Street until then, with detours signposted from the roundabout.",
+    "Mayor Dean Rees said the project came in under budget after a dry winter let crews pour early.",
+    "The old timber crossing, built in 1934, will stay open to walkers and cyclists as a heritage path.",
+    "Traders on Reid Street asked for parking help during the closure, and the council agreed to a trial.",
+    "A community picnic is planned for the opening weekend, with food trucks and a local brass band.",
+    "Engineers tested the deck last week by parking six loaded trucks across its middle span overnight.",
+    "VicRoads will review the speed limit on the approach once traffic counts are in after six months.",
+    "The state government paid two thirds of the cost from its regional roads fund announced in 2024.",
+    "Residents of the east side said the crossing will cut their trip to the hospital by ten minutes.",
+    "Council will vote in March on naming the bridge after a local nurse who served in two world wars.",
+    "Submissions on the name close on February 20, and can be made online or at the library counter.",
+]
+GATED_OFFER = "<p>Subscribe to finish this story and read every one after it, plus the full archive.</p><p>View all subscription options</p>"
+
+
+def gated_page(article, shown=2, before="", url="https://news.example.com/story"):
+    body = f"<article><h1>Council bridge opens next month</h1>{before}"
+    body += "".join(f"<p>{line}</p>" for line in GATED_STORY[:shown]) + GATED_OFFER + "</article>"
+    # as pages write it: a closing tag inside the data escaped, so the script element holds it all
+    data = '<script type="application/ld+json">' + json.dumps(article).replace("</", "<\\/") + "</script>"
+    return page(data, body, url)
+
+
+def own(**fields):
+    return {"@context": "https://schema.org", "@type": "NewsArticle", "articleBody": "\n\n".join(GATED_STORY), **fields}
+
+
+def test_a_paywall_teaser_reads_the_pages_own_article_body():
+    url = "https://news.example.com/story"
+    before = "<p>The bridge from the river bank, where the works start.</p>"
+    for article in (
+        own(url=url),
+        own(mainEntityOfPage={"@type": "WebPage", "@id": url}),
+        own(**{"@id": f"{url}#article"}, headline="An SEO headline of its own"),
+        own(headline="Council bridge opens next month"),
+    ):
+        text = bare_extraction(gated_page(article, before=before), url=url).text
+        # what came before the story stays; the story is whole and the gate is gone
+        assert text.splitlines() == [
+            "Council bridge opens next month",
+            "The bridge from the river bank, where the works start.",
+            *GATED_STORY,
+        ]
+
+
+def test_a_page_that_shows_the_story_keeps_its_extraction():
+    # the data words the story its own way (another headline, a sentence fewer): the page shows it whole
+    article = own(url="https://news.example.com/story", articleBody=" ".join(GATED_STORY[:-1]))
+    text = bare_extraction(gated_page(article, shown=12), url="https://news.example.com/story").text
+    assert text.splitlines()[1:13] == GATED_STORY
+    assert "Subscribe to finish" in text
+
+
+def test_another_storys_data_is_not_the_pages_body():
+    # a page that embeds a wire story's schema: neither its URL nor its headline is the page's
+    article = own(url="https://wire.example.com/other", headline="Socceroos name their World Cup squad")
+    text = bare_extraction(gated_page(article), url="https://news.example.com/story").text
+    assert text.splitlines()[1:3] == GATED_STORY[:2]
+    assert "Subscribe to finish" in text
+    # nor is a short body, or one of a type that is no story
+    for article in (
+        own(url="https://news.example.com/story", articleBody="\n".join(GATED_STORY[:3])),
+        own(url="https://news.example.com/story", **{"@type": "LiveBlogPosting"}),
+    ):
+        assert "Subscribe to finish" in bare_extraction(gated_page(article), url="https://news.example.com/story").text
+
+
+def test_a_subscription_offer_served_for_the_story_gives_way_to_its_body():
+    offer = "<div><h2>The No. 1 source of news</h2><p>Digital $8 a week, billed weekly. Cancel anytime.</p></div>"
+    html = page(ld(own(headline="Council bridge opens next month")), f"<h1>Council bridge opens next month</h1>{offer}")
+    assert bare_extraction(html, url="https://news.example.com/story").text.splitlines() == GATED_STORY
+
+
+def test_paragraphs_a_cms_glued_together_come_apart():
+    from trafilatura.baseline import json_paragraphs
+
+    assert json_paragraphs(
+        "The firm began in 2021.The network covered 200 sqkm.“It works,” he said.Then U.S. sites followed."
+    ) == [
+        "The firm began in 2021.",
+        "The network covered 200 sqkm.“It works,” he said.",
+        "Then U.S. sites followed.",
+    ]
+    assert json_paragraphs("<p>One.</p><p>Two <b>bold</b>.</p><br>Three") == ["One.", "Two bold.", "Three"]
+    assert json_paragraphs("Line one.\n\nLine two.") == ["Line one.", "Line two."]
+
+
+def test_a_live_blogs_updates_and_data_worded_its_own_way_leave_the_extraction():
+    url = "https://news.example.com/story"
+    # each update of a live blog carries the page's URL: a post of the page, not its article
+    live = {
+        "@context": "https://schema.org",
+        "@type": "LiveBlogPosting",
+        "url": url,
+        "liveBlogUpdate": [{"@type": "BlogPosting", "url": url, "articleBody": "\n".join(GATED_STORY)}],
+    }
+    assert "Subscribe to finish" in bare_extraction(gated_page(live), url=url).text
+    # the page shows the story whole; the data runs its sentences together and escapes its entities twice
+    glued = "".join(GATED_STORY).replace(" ", "&amp;nbsp;", 3)
+    text = bare_extraction(gated_page(own(url=url, articleBody=glued), shown=12), url=url).text
+    assert "Subscribe to finish" in text
+
+
+def test_a_body_written_as_a_json_string_with_entities_escaped_twice_is_read():
+    url = "https://news.example.com/story"
+    story = [*GATED_STORY[:4], "Reid &amp;amp; Co, the builder, finished the deck a week early.", *GATED_STORY[4:]]
+    body = json.dumps("".join(f"<p>{line}</p>\n" for line in story))
+    text = bare_extraction(gated_page(own(url=url, articleBody=body)), url=url).text
+    expected = [line.replace("&amp;amp;", "&") for line in story]
+    assert text.splitlines()[1:] == expected
+
+
+def test_a_scripts_text_in_the_body_is_left_out_or_keeps_the_extraction():
+    url = "https://news.example.com/story"
+    # a script in the body's markup is left out
+    body = "".join(f"<p>{line}</p>" for line in GATED_STORY) + "<script>window.embeds = window.embeds || [];</script>"
+    text = bare_extraction(gated_page(own(url=url, articleBody=body)), url=url).text
+    assert text.splitlines()[1:] == GATED_STORY
+    # a script's text the CMS left once it took the tags out: the body is not the story alone
+    leftover = "\n".join([*GATED_STORY, "(() => {", "window.embeds = window.embeds || [];", "})()"])
+    text = bare_extraction(gated_page(own(url=url, articleBody=leftover)), url=url).text
+    assert "Subscribe to finish" in text
+
+
+def test_a_headline_written_with_character_references_names_the_page():
+    # the node names neither URL; its headline escapes the apostrophe the page's title shows
+    article = own(headline="Council bridge opens next month: the town&#39;s new crossing")
+    html = gated_page(article).replace(
+        "<h1>Council bridge opens next month</h1>", "<h1>Council bridge opens next month: the town's new crossing</h1>"
+    )
+    text = bare_extraction(html, url="https://news.example.com/other-url").text
+    assert text.splitlines()[1:] == GATED_STORY

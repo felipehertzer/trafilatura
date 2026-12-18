@@ -351,6 +351,52 @@ def html2txt(content: HtmlInput, clean: bool = True) -> str:
     return _spaced_text(basic_cleaning(body) if clean else body)
 
 
+# a sentence end glued to the capital of the next: paragraphs a CMS joined without a separator
+_GLUED_SENTENCES = re.compile(r"(?<=[a-z0-9][.!?])(?=[A-Z][a-z])|(?<=[a-z0-9][.!?][\"”’)])(?=[A-Z][a-z])")
+
+
+# an HTML character reference, left by a value escaped twice ("&amp;nbsp;" is "&nbsp;" once read)
+_ENTITY = re.compile(r"&(?:[a-zA-Z][a-zA-Z0-9]{1,31}|#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});")
+
+
+def json_paragraphs(raw: str) -> list[str]:
+    """The paragraphs of an embedded-JSON text value: its block elements when it carries markup,
+    else its lines. A value of one line whose sentences touch ("equipment.The firm") is a text
+    whose paragraph breaks were dropped: it comes apart at those joins. A value that is itself a
+    JSON string (quoted, with escaped newlines and closing tags) is read once more, and one
+    whose character references were escaped twice is unescaped twice. Scripts and styles in the
+    markup are left out."""
+    raw = raw.strip()
+    if len(raw) > 1 and raw[0] == raw[-1] == '"':
+        try:
+            decoded = json.loads(raw, strict=False)
+        except ValueError:
+            decoded = None
+        if isinstance(decoded, str):
+            raw = decoded
+    raw = unescape(raw)
+    if _ENTITY.search(raw):
+        raw = unescape(raw)
+    raw = remove_control_characters(raw)
+    if _HTML_MARKUP.search(raw):
+        try:
+            fragment = fragment_fromstring(raw, create_parent="div")
+        except Exception:  # pragma: no cover
+            fragment = None
+        if fragment is not None:
+            # a script's or a style's text is no part of the value's prose
+            for elem in fragment.xpath(".//script|.//style|.//noscript|.//template"):
+                elem.drop_tree()
+            for elem in fragment.iter(*_BLOCK_ELEMS):
+                elem.text = f"\n{elem.text or ''}"
+                elem.tail = f"\n{elem.tail or ''}"
+            raw = fragment.text_content()
+    lines = [line for line in map(trim, raw.splitlines()) if line]
+    if len(lines) == 1:
+        lines = [part for part in map(trim, _GLUED_SENTENCES.split(lines[0])) if part]
+    return lines
+
+
 def block_text(element: HtmlElement) -> str:
     """text_content() alternative that preserves word boundaries at block tags (#896)."""
     return _spaced_text(copy(element))
