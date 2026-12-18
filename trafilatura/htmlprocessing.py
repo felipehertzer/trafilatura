@@ -127,35 +127,39 @@ ALWAYS_CLEANED = {"head", "noscript", "script", "style"}
 UNDO_MAX_WORDS = 50
 
 
+# a stand-in for the text: a short line of visible text (a script is none), no link, no button, no
+# paragraph of prose
+_STAND_IN = (
+    "not(self::button or self::script or self::style or self::noscript or self::template)"
+    " and not(.//a) and not(.//button) and .//text()[normalize-space()][not(ancestor::script or ancestor::style)]"
+    " and string-length(normalize-space()) < 100 and not(.//p[string-length(normalize-space()) > 80])"
+)
+
+
 # The rest of an article that a "continue reading" control reveals: a hidden block, last in its
 # container (a style sheet, a script or page chrome such as a sidebar may follow it), right after an
 # element that is nothing but that control, holding article paragraphs and preceded by the visible
 # ones. Hidden blocks are otherwise discarded as page furniture. The control may also be a short status
 # notice with no link or button that a script replaces with the text (McPherson mastheads: "Hold tight
 # - we're checking permissions before loading more content" above div#lockable-1); the visible part
-# before such a notice may be a short lead ("At a glance:").
+# before such a notice may be a short lead ("At a glance:"), and the story behind it may be told in
+# short paragraphs, one sentence each, as long as one of them is a full one (police and court news).
 HIDDEN_CONTINUATION_XPATH = XPath(
-    """
+    f"""
     .//*[@hidden or @style][@hidden or contains(translate(@style, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ \t\r\n', 'abcdefghijklmnopqrstuvwxyz'),
     'display:none')]
-    [count(.//p[string-length(normalize-space()) > 80]) >= 2]
-    [(preceding-sibling::*[1][self::button or (.//button and normalize-space() = normalize-space(.//button[1]))]
+    [(count(.//p[string-length(normalize-space()) > 80]) >= 2
+      and preceding-sibling::*[1][self::button or (.//button and normalize-space() = normalize-space(.//button[1]))]
       and preceding-sibling::*[descendant-or-self::p[string-length(normalize-space()) > 80]])
-    or (preceding-sibling::*[1][not(self::button) and not(.//a) and not(.//button) and string-length(normalize-space()) > 0
-      and string-length(normalize-space()) < 100 and not(.//p[string-length(normalize-space()) > 80])]
+    or (.//p[string-length(normalize-space()) > 80] and count(.//p[normalize-space()]) >= 2
+      and preceding-sibling::*[1][{_STAND_IN}]
       and preceding-sibling::*[position() > 1][descendant-or-self::p[normalize-space()]])]
     """
 )
-
-
-# a stand-in for the text: short, no link, no button, no paragraph of prose
-_STAND_IN_NOTICE = XPath(
-    "self::*[not(self::button) and not(.//a) and not(.//button) and string-length(normalize-space()) < 100"
-    " and not(.//p[string-length(normalize-space()) > 80])]"
-)
+_STAND_IN_NOTICE = XPath(f"self::*[{_STAND_IN}]")
 _NESTED_CONTINUATION_XPATH = XPath(
     """.//*[@hidden or contains(translate(@style, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ \t\r\n', 'abcdefghijklmnopqrstuvwxyz'),
-    'display:none')][not(following-sibling::*)][.//p]"""
+    'display:none')][.//p]"""
 )
 
 
@@ -180,8 +184,9 @@ def reveal_hidden_continuation(tree: HtmlElement) -> None:
     there is the story's own (a subheading, a list)."""
     revealed: set[HtmlElement] = set()
     for elem in filter(_ends_its_container, HIDDEN_CONTINUATION_XPATH(tree)):
-        # its own last block hidden again is the rest of the same story (McPherson's #lockable-2)
-        for part in [elem, *_NESTED_CONTINUATION_XPATH(elem)]:
+        # its own last block hidden again is the rest of the same story (McPherson's #lockable-2, which
+        # div#pianoArticleContentFooter may follow)
+        for part in [elem, *filter(_ends_its_container, _NESTED_CONTINUATION_XPATH(elem))]:
             if part in revealed:
                 continue
             in_story = any(ancestor in revealed for ancestor in part.iterancestors())
