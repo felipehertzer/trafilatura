@@ -639,25 +639,6 @@ def _drop_trailing_furniture(
             result_body.remove(block)
 
 
-# with no frame, recovered text that is mostly the text of links to other pages is a page of teaser
-# cards (a story's gate dropped, its related stories left): its cards go, a story's own linked lines stay
-LINKED_RECOVERY_SHARE = 0.5
-LINK_CARD_SHARE = 0.8
-
-
-def _drop_link_cards(
-    result_body: _Element, recovered: list[tuple[_Element, int, list[_Element]]], link_texts: dict[str, list[str]]
-) -> None:
-    "Remove the recovered blocks that are links to other pages, when such blocks are most of the text."
-    blocks = [block for block, _, _ in recovered if block.getparent() is result_body]
-    texts = [_elem_text(block) for block in blocks]
-    if link_text_share(texts, link_texts) < LINKED_RECOVERY_SHARE:
-        return
-    for block, text in zip(blocks, texts, strict=True):
-        if text and link_text_share([text], link_texts) >= LINK_CARD_SHARE:
-            result_body.remove(block)
-
-
 SENTENCE_MIN_WORDS = 15
 _SENTENCE_END = re.compile(r"[.!?…][\"'’”)]?$")
 
@@ -715,8 +696,6 @@ def recover_wild_text(
     no_frame = len(result_body) == 0
     order: dict[_Element, int] = {elem: index for index, elem in enumerate(tree.iter())} if no_frame else {}
     marks = _article_end_marks(tree, order) if no_frame else []
-    # before the pruning strips the links
-    link_texts = page_link_texts(tree, options.url) if no_frame else {}
     recovered: list[tuple[_Element, int, list[_Element]]] = []
 
     pairs = pairs or []
@@ -794,7 +773,6 @@ def recover_wild_text(
         existing_elems.add(text)
     if no_frame:
         _drop_trailing_furniture(result_body, recovered, order, marks)
-        _drop_link_cards(result_body, recovered, link_texts)
     return result_body
 
 
